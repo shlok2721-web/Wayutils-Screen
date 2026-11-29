@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use image::RgbaImage;
 
 use crate::capture::{read_region_from_stdin, region_from_slurp_output, select_region, Capturer};
-use crate::cli::{Algorithm, Args};
+use crate::cli::{Algorithm, Args, DEFAULT_NO_PREVIEW_IDLE_DURATION};
 use crate::config::Config;
 use crate::idle_finish::IdleAutoFinish;
 use crate::output::{copy_to_clipboard, save_image};
@@ -20,6 +20,9 @@ use crate::types::{Control, LayerMessage, Region, StitchState, UserCommand};
 use crate::capture::gnome::GnomeControls;
 
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(45);
+/// How long to wait after region selection ends (slurp / GNOME selector) before
+/// grabbing the first frame, so the selection UI has actually left the screen.
+const SELECTION_SETTLE_DELAY: Duration = Duration::from_millis(250);
 const SIGNATURE_COLS: u32 = 18;
 const SIGNATURE_ROWS: u32 = 24;
 const DUPLICATE_AVG_DIFF: f32 = 1.1;
@@ -42,17 +45,45 @@ pub fn run(args: Args, config: Config) -> Result<()> {
 
     let capturer = Capturer::new(args.backend)?;
 
+    // Screenshot first, interface later: grab the first frame before the
+    // border, preview bar or GNOME controls are created, so none of them can
+    // end up in the image. The short wait lets the selection UI disappear.
+    thread::sleep(SELECTION_SETTLE_DELAY);
+    let first_frame = match capturer.capture(&region) {
+        Ok(frame) => Some(frame),
+        Err(err) => {
+            log::warn!("initial capture before overlays failed: {err}");
+            None
+        }
+    };
+
     let mut region_overlay = start_region_border(&args, &region);
 
     let control = Arc::new(Control::new());
     let state = Arc::new(Mutex::new(StitchState::default()));
 
     let (command_tx, command_rx) = mpsc::channel();
-    let auto_save_idle = args.effective_auto_save_idle();
 
-    let mut layer_overlay = start_preview_overlay(&args, &region, command_tx.clone());
+    // If the region leaves no free space for the panel, skip it entirely
+    // rather than drawing it over the region where it would be captured.
+    let panel_room = args.no_preview || crate::overlay::panel_has_room(&region, args.preview_width);
+    let mut auto_save_idle = args.effective_auto_save_idle();
+    if !panel_room {
+        log::info!("【预览浮层】【跳过】选区周围没有空间，不显示面板；滚动空闲后将自动完成");
+        if auto_save_idle.is_none() {
+            // Without a panel there is no button to finish with.
+            auto_save_idle = Some(DEFAULT_NO_PREVIEW_IDLE_DURATION);
+        }
+    }
+
+    let mut layer_overlay = if panel_room {
+        start_preview_overlay(&args, &region, command_tx.clone())
+    } else {
+        None
+    };
     let fallback_controls = attach_fallback_controls(
         layer_overlay.is_none(),
+        panel_room,
         &args,
         &region,
         command_tx.clone(),
@@ -87,6 +118,7 @@ pub fn run(args: Args, config: Config) -> Result<()> {
         auto_save_idle,
         auto_finish_command,
         worker_command_tx,
+        first_frame,
     );
 
     let result = run_session(
@@ -291,7 +323,7 @@ fn is_wayland_session() -> bool {
 /// `capturer` 为截屏后端，`region` 为选区，`control` 为运行控制标志，`state` 为共享拼接状态，
 /// `preview_tx` 为预览通道，`preview_width` 为预览宽度，`algorithm` 为拼接算法，
 /// `auto_save_idle` 为空闲自动完成时长，`auto_finish_command` 为自动完成指令，
-/// `command_tx` 为会话指令发送端；返回工作线程句柄
+/// `command_tx` 为会话指令发送端，`first_frame` 为在任何浮层出现之前抢先截取的首帧；返回工作线程句柄
 #[allow(clippy::too_many_arguments)]
 fn spawn_capture_worker(
     capturer: Capturer,
@@ -304,6 +336,7 @@ fn spawn_capture_worker(
     auto_save_idle: Option<Duration>,
     auto_finish_command: UserCommand,
     command_tx: Option<mpsc::Sender<UserCommand>>,
+    first_frame: Option<RgbaImage>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let config = match algorithm {
@@ -331,6 +364,9 @@ fn spawn_capture_worker(
         let mut idle_finish = IdleAutoFinish::new(auto_save_idle);
         let mut last_capture_end: Option<Instant> = None;
         let mut last_signature: Option<Vec<u8>> = None;
+        // Frame captured before any overlay was shown; consumed by the first
+        // loop iteration instead of capturing again.
+        let mut pending_frame = first_frame;
 
         while control.is_running() {
             if control.is_paused() {
@@ -347,7 +383,12 @@ fn spawn_capture_worker(
                 }
             }
 
-            match capturer.capture(&region) {
+            let captured = match pending_frame.take() {
+                Some(frame) => Ok(frame),
+                None => capturer.capture(&region),
+            };
+
+            match captured {
                 Ok(frame) => {
                     let now = Instant::now();
                     last_capture_end = Some(now);
@@ -635,10 +676,11 @@ fn start_preview_overlay(
 
 /// 没有预览浮层时按模式改用 GNOME 按钮、终端命令或空闲自动完成
 ///
-/// `needed` 表示预览浮层未启动，`args` 为命令行参数，`region` 为选区，
+/// `needed` 表示预览浮层未启动，`panel_room` 表示选区周围是否有空间放面板（没有则不显示 GNOME 按钮），`args` 为命令行参数，`region` 为选区，
 /// `tx` 为会话命令通道，`auto_save_enabled` 表示是否启用了空闲自动完成；返回需保持存活的句柄
 fn attach_fallback_controls(
     needed: bool,
+    panel_room: bool,
     args: &Args,
     region: &Region,
     tx: mpsc::Sender<UserCommand>,
@@ -653,7 +695,7 @@ fn attach_fallback_controls(
     }
 
     // 1. 仅在未显式禁用预览时，在 GNOME 会话下启用扩展控制条
-    if !args.no_preview && crate::capture::gnome::is_gnome_session() {
+    if panel_room && !args.no_preview && crate::capture::gnome::is_gnome_session() {
         match GnomeControls::spawn(region, tx.clone()) {
             Ok(thread) => {
                 return FallbackControls {

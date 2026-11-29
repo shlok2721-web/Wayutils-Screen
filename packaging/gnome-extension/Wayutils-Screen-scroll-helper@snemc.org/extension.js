@@ -63,7 +63,10 @@ function eventPoint(event) {
     return [0, 0];
 }
 
-function finishScreenshotArea(source, result, stream, filename, invocation) {
+function finishScreenshotArea(source, result, stream, filename, invocation, restore) {
+    if (restore) {
+        restore();
+    }
     try {
         const finishResult = source.screenshot_area_finish(result);
         const success = Array.isArray(finishResult) ? finishResult[0] : Boolean(finishResult);
@@ -285,12 +288,16 @@ export default class Wayutils-ScreenHelper extends Extension {
             return;
         }
         const [x, y, width, height, filename] = parameters.deepUnpack();
+        // The control bar is a Shell actor, so a capture that overlaps it would
+        // contain the buttons. Hide it just for this capture (only if it
+        // overlaps the area) and bring it back as soon as the capture is done.
+        const restoreControls = this._hideControlsDuringCapture(x, y, width, height);
         let stream = null;
         try {
             const file = Gio.File.new_for_path(filename);
             stream = file.replace(null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
             screenshot.screenshot_area(x, y, width, height, stream, (source, result) => {
-                finishScreenshotArea(source, result, stream, filename, invocation);
+                finishScreenshotArea(source, result, stream, filename, invocation, restoreControls);
             });
         } catch (e) {
             if (stream) {
@@ -302,12 +309,42 @@ export default class Wayutils-ScreenHelper extends Extension {
             }
             try {
                 screenshot.screenshot_area(x, y, width, height, filename, (source, result) => {
-                    finishScreenshotArea(source, result, null, filename, invocation);
+                    finishScreenshotArea(source, result, null, filename, invocation, restoreControls);
                 });
             } catch (legacyError) {
+                restoreControls();
                 invocation.return_dbus_error(`${IFACE}.Error`, legacyError.message || e.message);
             }
         }
+    }
+
+    _hideControlsDuringCapture(x, y, width, height) {
+        const panel = this._controls;
+        if (!panel || !panel.visible) {
+            return () => {};
+        }
+        const [px, py] = panel.get_transformed_position();
+        let [pw, ph] = panel.get_size();
+        if (!pw || !ph) {
+            pw = 280;
+            ph = 48;
+        }
+        const overlaps = px < x + width && px + pw > x && py < y + height && py + ph > y;
+        if (!overlaps) {
+            return () => {};
+        }
+        panel.hide();
+        let restored = false;
+        return () => {
+            if (restored) {
+                return;
+            }
+            restored = true;
+            // The bar may have been destroyed meanwhile (HideControls).
+            if (this._controls === panel) {
+                panel.show();
+            }
+        };
     }
 
     _showControls(x, y, width, height) {

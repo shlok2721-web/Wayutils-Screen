@@ -39,8 +39,8 @@ mod placement;
 
 use drawing::{blit_preview_bottom, draw_control_bar};
 use placement::{
-    compute_layer_margins, find_output_by_id, output_rects_from_state, select_output_for_region,
-    OutputRect,
+    compute_overlay_placement, find_output_by_id, output_rects_from_state,
+    select_output_for_region, OutputRect,
 };
 
 // Re-exported so other modules (editor, record) can size themselves to the
@@ -49,6 +49,15 @@ pub(crate) use placement::probe_output_rects;
 
 const INITIAL_HEIGHT: u32 = CONTROL_BAR_HEIGHT;
 const PREVIEW_GAP: i32 = 8;
+
+/// Whether a panel `panel_width` px wide fits next to, above or below the
+/// region without covering it. Unknown output geometry counts as "fits".
+pub(crate) fn panel_has_room(region: &Region, panel_width: u32) -> bool {
+    match probe_output_rects() {
+        Ok(rects) => compute_overlay_placement(region, panel_width, &rects).is_some(),
+        Err(_) => true,
+    }
+}
 
 pub struct LayerShellOverlay {
     tx: Option<mpsc::Sender<LayerMessage>>,
@@ -137,9 +146,15 @@ impl LayerPreview {
 
     fn update_position(&mut self) {
         let output_rects = self.output_rects();
-        let (margin_top, margin_left) =
-            compute_layer_margins(&self.region, self.width, &output_rects);
-        self.layer.set_margin(margin_top, 0, 0, margin_left);
+        // No free space: keep the last position (the panel is never created
+        // in that case, see `run_layer_shell_overlay`).
+        let Some(placement) = compute_overlay_placement(&self.region, self.width, &output_rects)
+        else {
+            return;
+        };
+        self.max_height = placement.max_height;
+        self.layer
+            .set_margin(placement.margin_top, 0, 0, placement.margin_left);
     }
 
     fn desired_size_from_preview(&self, preview: &PreviewImage) -> (u32, u32) {
@@ -715,13 +730,15 @@ fn run_layer_shell_overlay(
         selected_output.as_ref(),
     );
 
-    let (margin_top, margin_left) =
-        compute_layer_margins(&region, initial_preview_width, &output_rects);
+    let Some(placement) = compute_overlay_placement(&region, initial_preview_width, &output_rects)
+    else {
+        bail!("no free space around the region for the preview panel");
+    };
 
     layer.set_anchor(Anchor::TOP | Anchor::LEFT);
     layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
     layer.set_exclusive_zone(0);
-    layer.set_margin(margin_top, 0, 0, margin_left);
+    layer.set_margin(placement.margin_top, 0, 0, placement.margin_left);
     layer.set_size(initial_preview_width, INITIAL_HEIGHT);
 
     let input_region = compositor.wl_compositor().create_region(&qh, ());
@@ -742,7 +759,7 @@ fn run_layer_shell_overlay(
         input_size: None,
         width: initial_preview_width,
         height: INITIAL_HEIGHT,
-        max_height: region.h,
+        max_height: placement.max_height,
         region,
         configured: false,
         exit: false,

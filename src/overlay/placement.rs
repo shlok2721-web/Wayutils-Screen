@@ -9,9 +9,14 @@ use wayland_client::{
     globals::registry_queue_init, protocol::wl_output, Connection, Proxy, QueueHandle,
 };
 
+use crate::constants::CONTROL_BAR_HEIGHT;
 use crate::types::Region;
 
 use super::PREVIEW_GAP;
+
+/// Minimum free vertical room (px) needed to park the overlay above/below the
+/// region: the control bar plus a sliver of preview.
+const MIN_VERTICAL_ROOM: i64 = CONTROL_BAR_HEIGHT as i64 + 48;
 
 /// Output geometry in global compositor coordinates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,6 +196,83 @@ pub(crate) fn compute_layer_margins(
     }
 }
 
+/// Where the preview/control overlay goes and how tall it may grow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OverlayPlacement {
+    pub(crate) margin_top: i32,
+    pub(crate) margin_left: i32,
+    pub(crate) max_height: u32,
+}
+
+/// Picks a spot for the overlay that does not cover the captured region, so
+/// the buttons never show up in the screenshot frames.
+///
+/// Order of preference: right of the region, left of it, below it, above it.
+/// Returns `None` when the region leaves no room on any side (e.g. it fills
+/// the whole output): the panel is then not shown at all, because drawing it
+/// over the region would put the buttons into the captured frames.
+pub(crate) fn compute_overlay_placement(
+    region: &Region,
+    preview_width: u32,
+    outputs: &[OutputRect],
+) -> Option<OverlayPlacement> {
+    let (margin_top, margin_left) = compute_layer_margins(region, preview_width, outputs);
+    let side = OverlayPlacement {
+        margin_top,
+        margin_left,
+        max_height: region.h,
+    };
+    // Unknown output geometry: keep the old side placement.
+    let Some(output) = select_output_for_region(region, outputs) else {
+        return Some(side);
+    };
+
+    let width = i64::from(preview_width.max(1));
+    let region_left = i64::from(region.x);
+    let region_right = region_left.saturating_add(i64::from(region.w));
+    let region_top = i64::from(region.y);
+    let region_bottom = region_top.saturating_add(i64::from(region.h));
+
+    // The side placement is fine as long as it does not overlap horizontally.
+    let side_left = i64::from(margin_left).saturating_add(i64::from(output.x));
+    if side_left >= region_right || side_left.saturating_add(width) <= region_left {
+        return Some(side);
+    }
+
+    let out_left = i64::from(output.x);
+    let out_right = i64::from(output.right());
+    let out_top = i64::from(output.y);
+    let out_bottom = i64::from(output.bottom());
+    let gap = i64::from(PREVIEW_GAP);
+
+    // Line the overlay up with the region's left edge, kept on the output.
+    let max_left = out_right.saturating_sub(width).max(out_left);
+    let left = region_left.clamp(out_left, max_left);
+    let vertical_left = i64_to_i32_saturating(left - out_left);
+
+    let below_room = out_bottom - region_bottom.saturating_add(gap);
+    if below_room >= MIN_VERTICAL_ROOM {
+        return Some(OverlayPlacement {
+            margin_top: i64_to_i32_saturating(region_bottom + gap - out_top),
+            margin_left: vertical_left,
+            max_height: below_room.min(i64::from(region.h)) as u32,
+        });
+    }
+
+    let above_room = region_top - gap - out_top;
+    if above_room >= MIN_VERTICAL_ROOM {
+        let max_height = above_room.min(i64::from(region.h));
+        return Some(OverlayPlacement {
+            margin_top: i64_to_i32_saturating(above_room - max_height),
+            margin_left: vertical_left,
+            max_height: max_height as u32,
+        });
+    }
+
+    // No free space anywhere around the region: do not show the panel.
+    None
+}
+
 pub(crate) fn output_rects_from_state(output_state: &OutputState) -> Vec<OutputRect> {
     output_state
         .outputs()
@@ -267,7 +349,7 @@ pub(crate) fn probe_output_rects() -> Result<Vec<OutputRect>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_preview_margin_left, OutputRect, PREVIEW_GAP};
+    use super::{compute_overlay_placement, compute_preview_margin_left, OutputRect, PREVIEW_GAP};
     use crate::types::Region;
 
     fn region(x: i32, y: i32, w: u32, h: u32) -> Region {
@@ -328,6 +410,49 @@ mod tests {
         let left = compute_preview_margin_left(&region, 400, &outputs);
 
         assert_eq!(left, 3600 - PREVIEW_GAP - 400);
+    }
+
+    #[test]
+    fn full_width_region_puts_overlay_below_instead_of_on_top() {
+        let outputs = [output(0, 0, 1920, 1080)];
+        let region = region(0, 0, 1920, 600);
+
+        let placement = compute_overlay_placement(&region, 280, &outputs).unwrap();
+
+        assert_eq!(placement.margin_top, 600 + PREVIEW_GAP);
+        assert_eq!(placement.margin_left, 0);
+        assert!(placement.max_height as i32 <= 1080 - 600 - PREVIEW_GAP);
+    }
+
+    #[test]
+    fn full_width_region_near_bottom_puts_overlay_above() {
+        let outputs = [output(0, 0, 1920, 1080)];
+        let region = region(0, 500, 1920, 560);
+
+        let placement = compute_overlay_placement(&region, 280, &outputs).unwrap();
+
+        assert_eq!(placement.margin_top, 0);
+        assert_eq!(placement.max_height as i32, 500 - PREVIEW_GAP);
+    }
+
+    #[test]
+    fn fullscreen_region_has_no_free_space_so_no_panel() {
+        let outputs = [output(0, 0, 1920, 1080)];
+        let region = region(0, 0, 1920, 1080);
+
+        assert!(compute_overlay_placement(&region, 280, &outputs).is_none());
+    }
+
+    #[test]
+    fn side_placement_is_kept_when_it_fits() {
+        let outputs = [output(0, 0, 1920, 1080)];
+        let region = region(200, 100, 400, 300);
+
+        let placement = compute_overlay_placement(&region, 280, &outputs).unwrap();
+
+        assert_eq!(placement.margin_left, 200 + 400 + PREVIEW_GAP);
+        assert_eq!(placement.margin_top, 100);
+        assert_eq!(placement.max_height, 300);
     }
 
     #[test]
