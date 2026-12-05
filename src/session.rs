@@ -91,19 +91,26 @@ pub fn run(args: Args, config: Config) -> Result<()> {
     // rather than drawing it over the region where it would be captured.
     let panel_room = args.no_preview || crate::overlay::panel_has_room(&region, args.preview_width);
     let mut auto_save_idle = args.effective_auto_save_idle();
+    let hotkeys_active = session_hotkeys.as_ref().is_some_and(|h| h.is_active());
     if !panel_room {
-        log::info!("【预览浮层】【跳过】选区周围没有空间，不显示面板；滚动空闲后将自动完成");
-        // Tell the user *why* there are no buttons (typically a fullscreen
-        // selection: the panel would otherwise be drawn over, and captured
-        // with, the content) and how to reach Record anyway.
-        crate::record::notify(
-            "Wayutils-Screen",
-            "Fullscreen capture: no room for the control panel. Stop scrolling to auto-finish, \
-             or use the terminal (r = record, e = edit).",
-        );
-        if auto_save_idle.is_none() {
-            // Without a panel there is no button to finish with.
-            auto_save_idle = Some(DEFAULT_NO_PREVIEW_IDLE_DURATION);
+        log::info!("【预览浮层】【跳过】选区周围没有空间，不显示面板");
+        if hotkeys_active {
+            // Explicit global hotkeys are the controls here, so don't
+            // finish behind the user's back after an idle period.
+            crate::record::notify(
+                "Wayutils-Screen",
+                "Fullscreen capture: Ctrl+Shift+C copy, S save, E edit, R record, P pause, Q quit.",
+            );
+        } else {
+            crate::record::notify(
+                "Wayutils-Screen",
+                "Fullscreen capture: no room for the control panel. Stop scrolling to auto-finish, \
+                 or use the terminal (r = record, e = edit).",
+            );
+            if auto_save_idle.is_none() {
+                // Without a panel or hotkeys there is no way to finish.
+                auto_save_idle = Some(DEFAULT_NO_PREVIEW_IDLE_DURATION);
+            }
         }
     }
 
@@ -122,7 +129,7 @@ pub fn run(args: Args, config: Config) -> Result<()> {
     );
     let fail_on_action_error = should_fail_on_action_error(
         layer_overlay.is_some(),
-        fallback_controls.has_interactive_control,
+        fallback_controls.has_interactive_control || hotkeys_active,
         args.no_preview,
     );
 

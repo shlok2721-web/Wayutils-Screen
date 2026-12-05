@@ -57,6 +57,15 @@ pub fn actions_for(mode: HotkeyMode) -> &'static [CtlAction] {
 pub struct Hotkeys {
     cleanups: Vec<Box<dyn FnOnce() + Send>>,
     _server: Option<ctl::Server>,
+    backend: Option<&'static str>,
+}
+
+impl Hotkeys {
+    /// True when some backend accepted the hotkeys (so the session has
+    /// explicit controls and needn't auto-finish after idling).
+    pub fn is_active(&self) -> bool {
+        self.backend.is_some()
+    }
 }
 
 impl Drop for Hotkeys {
@@ -74,6 +83,7 @@ pub fn start(mode: HotkeyMode, on_action: Arc<dyn Fn(CtlAction) + Send + Sync>) 
     let mut hotkeys = Hotkeys {
         cleanups: Vec::new(),
         _server: None,
+        backend: None,
     };
 
     match ctl::Server::start(on_action.clone()) {
@@ -90,22 +100,36 @@ pub fn start(mode: HotkeyMode, on_action: Arc<dyn Fn(CtlAction) + Send + Sync>) 
         .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_else(|| "Wayutils-Screen".to_string());
 
-    let result = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        bind_hyprland(&exe, actions)
-    } else if std::env::var_os("SWAYSOCK").is_some() {
-        bind_sway(&exe, actions)
-    } else {
-        bind_portal(actions, on_action)
-    };
+    let (name, result): (&'static str, Result<Cleanup>) =
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            ("Hyprland", bind_hyprland(&exe, actions))
+        } else if std::env::var_os("SWAYSOCK").is_some() {
+            ("Sway", bind_sway(&exe, actions))
+        } else {
+            ("the GlobalShortcuts portal", bind_portal(actions, on_action))
+        };
 
+    // Printed (not just logged) so a failure is never silent.
+    let keys: Vec<String> = actions
+        .iter()
+        .map(|a| a.key().to_ascii_uppercase().to_string())
+        .collect();
     match result {
-        Ok(cleanup) => hotkeys.cleanups.push(cleanup),
+        Ok(cleanup) => {
+            hotkeys.cleanups.push(cleanup);
+            hotkeys.backend = Some(name);
+            eprintln!(
+                "Global hotkeys active via {name}: Ctrl+Shift+{} ({})",
+                keys.join("/"),
+                actions.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
+            );
+        }
         Err(err) => {
-            log::warn!("global hotkeys unavailable: {err:#}");
+            eprintln!("Global hotkeys unavailable via {name}: {err:#}");
             crate::record::notify(
                 "Wayutils-Screen",
-                "Global hotkeys aren't available on this compositor. Bind \
-                 `Wayutils-Screen --ctl copy|save|edit|record|pause|quit` in its config.",
+                "Global hotkeys couldn't be registered. Bind \
+                 `Wayutils-Screen --ctl copy|save|edit|record|pause|quit` in your compositor config.",
             );
         }
     }
@@ -115,24 +139,175 @@ pub fn start(mode: HotkeyMode, on_action: Arc<dyn Fn(CtlAction) + Send + Sync>) 
 type Cleanup = Box<dyn FnOnce() + Send>;
 
 // ---------------------------------------------------------------- Hyprland
+//
+// Hyprland >= 0.55 can run a Lua config, where `hyprctl keyword` is rejected
+// and binds must go through `hyprctl eval "hl.bind(...)"`. Older/hyprlang
+// setups still use `hyprctl keyword bind`. Both are tried, and the result is
+// verified against `hyprctl binds`, so success is never assumed.
+//
+// Ownership: any existing bind on the same Ctrl+Shift+<key> is removed first
+// (so the user's own config can't also fire), ours are added with the
+// "bypass app shortcut inhibitors" flag (so apps can't swallow them), and on
+// exit the config is reloaded if we displaced any of the user's binds.
 
-fn hypr_combo(action: CtlAction) -> String {
-    format!("CTRL SHIFT, {}", action.key())
+const HYPR_CTRL_SHIFT: u32 = 1 | 4; // SHIFT | CTRL
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct HyprBind {
+    modmask: u32,
+    key: String,
+    submap: String,
+    arg: String,
+}
+
+/// Parses the plain-text output of `hyprctl binds`.
+fn parse_hypr_binds(text: &str) -> Vec<HyprBind> {
+    let mut binds = Vec::new();
+    let mut current: Option<HyprBind> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "bind" {
+            if let Some(done) = current.take() {
+                binds.push(done);
+            }
+            current = Some(HyprBind::default());
+            continue;
+        }
+        let Some(bind) = current.as_mut() else { continue };
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let value = value.trim();
+            match name.trim() {
+                "modmask" => bind.modmask = value.parse().unwrap_or(0),
+                "key" => bind.key = value.to_owned(),
+                "submap" => bind.submap = value.to_owned(),
+                "arg" => bind.arg = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+    if let Some(done) = current {
+        binds.push(done);
+    }
+    binds
+}
+
+fn hypr_run(args: &[&str]) -> Result<String> {
+    let output = Command::new("hyprctl")
+        .args(args)
+        .output()
+        .context("failed to run hyprctl")?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let lowered = format!("{stdout} {stderr}").to_ascii_lowercase();
+    let failed = !output.status.success()
+        || ["error", "invalid", "unknown", "failed", "rejected"]
+            .iter()
+            .any(|word| lowered.contains(word));
+    if failed {
+        bail!("hyprctl {} -> {} {}", args.join(" "), stdout, stderr);
+    }
+    Ok(stdout)
+}
+
+fn hypr_binds() -> Vec<HyprBind> {
+    hypr_run(&["binds"])
+        .map(|text| parse_hypr_binds(&text))
+        .unwrap_or_default()
+}
+
+fn lua_str(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn lua_unbind_all(action: CtlAction) -> String {
+    let upper = action.key().to_ascii_uppercase();
+    let lower = action.key();
+    format!(
+        "hl.unbind(\"CTRL + SHIFT + {upper}\"); hl.unbind(\"CTRL + SHIFT + {lower}\"); \
+         hl.unbind(\"SHIFT + CTRL + {upper}\"); hl.unbind(\"SHIFT + CTRL + {lower}\")"
+    )
+}
+
+/// Registers one action through the Lua API, trying the "ignore shortcut
+/// inhibitors" flag under both names the docs use, then without it.
+fn lua_bind(exe: &str, action: CtlAction) -> Result<()> {
+    let command = lua_str(&format!("'{exe}' --ctl {}", action.name()));
+    let key = action.key().to_ascii_uppercase();
+    let mut last_err = None;
+    for flags in ["{ dont_inhibit = true }", "{ bypass = true }", "{}"] {
+        let code = format!(
+            "{}; hl.bind(\"CTRL + SHIFT + {key}\", hl.dsp.exec_cmd(\"{command}\"), {flags})",
+            lua_unbind_all(action)
+        );
+        match hypr_run(&["eval", &code]) {
+            Ok(_) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("hyprctl eval failed")))
+}
+
+/// hyprlang path: `bindp` ignores shortcut inhibitors.
+fn keyword_bind(exe: &str, action: CtlAction) -> Result<()> {
+    let combo = format!("CTRL SHIFT, {}", action.key());
+    let _ = hypr_run(&["keyword", "unbind", &combo]);
+    let spec = format!("{combo}, exec, '{exe}' --ctl {}", action.name());
+    hypr_run(&["keyword", "bindp", &spec])
+        .or_else(|_| hypr_run(&["keyword", "bind", &spec]))
+        .map(|_| ())
+}
+
+fn ours_registered(actions: &[CtlAction]) -> bool {
+    let binds = hypr_binds();
+    actions.iter().all(|action| {
+        let needle = format!("--ctl {}", action.name());
+        binds.iter().any(|b| b.arg.contains(&needle))
+    })
 }
 
 fn bind_hyprland(exe: &str, actions: &'static [CtlAction]) -> Result<Cleanup> {
-    for &action in actions {
-        let spec = format!(
-            "{}, exec, '{}' --ctl {}",
-            hypr_combo(action),
-            exe,
-            action.name()
-        );
-        run_ok("hyprctl", &["keyword", "bind", &spec])?;
+    // Remember whether we are about to displace the user's own binds.
+    let displaced = hypr_binds().iter().any(|b| {
+        b.submap.is_empty()
+            && b.modmask & 0b1111_0101 == HYPR_CTRL_SHIFT
+            && actions
+                .iter()
+                .any(|a| b.key.eq_ignore_ascii_case(&a.key().to_string()))
+            && !b.arg.contains("--ctl ")
+    });
+
+    // 1. Lua config (Hyprland >= 0.55), then 2. classic hyprlang.
+    let mut errors = Vec::new();
+    let mut used_lua = false;
+    let lua_result: Result<()> = actions.iter().try_for_each(|&a| lua_bind(exe, a));
+    match lua_result {
+        Ok(()) if ours_registered(actions) => used_lua = true,
+        Ok(()) => errors.push("eval accepted but binds not registered".to_string()),
+        Err(err) => errors.push(format!("{err:#}")),
     }
+    if !used_lua {
+        let keyword_result: Result<()> = actions.iter().try_for_each(|&a| keyword_bind(exe, a));
+        match keyword_result {
+            Ok(()) if ours_registered(actions) => {}
+            Ok(()) => bail!(
+                "hyprctl accepted the binds but they are not registered ({})",
+                errors.join("; ")
+            ),
+            Err(err) => bail!("{err:#} (lua attempt: {})", errors.join("; ")),
+        }
+    }
+
     Ok(Box::new(move || {
         for &action in actions {
-            let _ = run_ok("hyprctl", &["keyword", "unbind", &hypr_combo(action)]);
+            if used_lua {
+                let _ = hypr_run(&["eval", &lua_unbind_all(action)]);
+            } else {
+                let _ = hypr_run(&["keyword", "unbind", &format!("CTRL SHIFT, {}", action.key())]);
+            }
+        }
+        if displaced {
+            // Put the user's own binds back.
+            let _ = hypr_run(&["reload"]);
         }
     }))
 }
@@ -146,10 +321,10 @@ fn sway_combo(action: CtlAction) -> String {
 fn bind_sway(exe: &str, actions: &'static [CtlAction]) -> Result<Cleanup> {
     for &action in actions {
         let command = format!("'{}' --ctl {}", exe, action.name());
-        run_ok(
-            "swaymsg",
-            &["bindsym", &sway_combo(action), "exec", &command],
-        )?;
+        let combo = sway_combo(action);
+        // --inhibited: still fires while an app holds a shortcut inhibitor.
+        run_ok("swaymsg", &["bindsym", "--inhibited", &combo, "exec", &command])
+            .or_else(|_| run_ok("swaymsg", &["bindsym", &combo, "exec", &command]))?;
     }
     Ok(Box::new(move || {
         for &action in actions {
@@ -169,12 +344,6 @@ fn run_ok(program: &str, args: &[&str]) -> Result<()> {
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         );
-    }
-    // hyprctl reports errors on stdout with a zero exit status.
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first = stdout.trim();
-    if program == "hyprctl" && !first.is_empty() && first != "ok" {
-        bail!("hyprctl {} failed: {first}", args.join(" "));
     }
     Ok(())
 }
@@ -419,7 +588,26 @@ mod tests {
 
     #[test]
     fn compositor_combos_are_formatted() {
-        assert_eq!(hypr_combo(CtlAction::Copy), "CTRL SHIFT, c");
         assert_eq!(sway_combo(CtlAction::Record), "Ctrl+Shift+r");
+    }
+
+    #[test]
+    fn parses_hyprctl_binds_text() {
+        let text = "bind\n\tlocked: false\n\tmodmask: 5\n\tsubmap: \n\tkey: C\n\tkeycode: 0\n\
+                    \tdispatcher: exec\n\targ: kitty --class a:b\n\nbind\n\tmodmask: 64\n\tsubmap: \n\
+                    \tkey: Q\n\targ: \n";
+        let binds = parse_hypr_binds(text);
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[0].modmask, HYPR_CTRL_SHIFT);
+        assert_eq!(binds[0].key, "C");
+        assert_eq!(binds[0].arg, "kitty --class a:b");
+        assert_eq!(binds[1].modmask, 64);
+    }
+
+    #[test]
+    fn lua_strings_are_escaped_and_unbind_covers_both_cases() {
+        assert_eq!(lua_str(r#"a"b\c"#), r#"a\"b\\c"#);
+        let code = lua_unbind_all(CtlAction::Copy);
+        assert!(code.contains("CTRL + SHIFT + C") && code.contains("CTRL + SHIFT + c"));
     }
 }
