@@ -109,6 +109,30 @@ pub struct Args {
     /// config.toml's [recording] fps, or 12 if that is also unset).
     #[arg(long)]
     pub fps: Option<u32>,
+
+    /// With --record and fullscreen, which monitor to record (1 = first).
+    /// Without it, a single monitor is used directly and with several you
+    /// are asked to click the one to record.
+    #[arg(long, value_name = "N", value_parser = parse_monitor_index)]
+    pub monitor: Option<usize>,
+
+    /// With --record, wait this long before the first frame so you can
+    /// switch windows or close menus (e.g. 3s, 1500ms).
+    #[arg(long, value_name = "DURATION", value_parser = parse_idle_duration)]
+    pub delay: Option<Duration>,
+
+    /// With --record, stop and save automatically after this long
+    /// (e.g. 30s, 2m).
+    #[arg(long, value_name = "DURATION", value_parser = parse_idle_duration)]
+    pub duration: Option<Duration>,
+
+    /// With --record, capture system audio (overrides config.toml).
+    #[arg(long, conflicts_with = "no_audio")]
+    pub audio: bool,
+
+    /// With --record, do not capture system audio (overrides config.toml).
+    #[arg(long)]
+    pub no_audio: bool,
 }
 
 impl Args {
@@ -183,6 +207,14 @@ pub fn parse_idle_duration(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(secs))
 }
 
+/// Parses `--monitor`: a 1-based monitor number.
+pub fn parse_monitor_index(raw: &str) -> Result<usize, String> {
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!("invalid monitor '{raw}' (expected 1, 2, 3, ...)")),
+    }
+}
+
 /// Options that consume a following value token when reordering argv.
 const VALUE_OPTS: &[&str] = &[
     "-o",
@@ -195,6 +227,9 @@ const VALUE_OPTS: &[&str] = &[
     "--backend",
     "--resolution",
     "--fps",
+    "--monitor",
+    "--delay",
+    "--duration",
 ];
 
 /// Rearranges argv so recognized flags/options come before positional
@@ -446,6 +481,29 @@ mod tests {
     fn edit_target_is_none_without_edit_flag() {
         let args = Args::try_parse_from(["Wayutils-Screen", "shot.png"]).unwrap();
         assert_eq!(args.edit_target(), None);
+    }
+
+    #[test]
+    fn parses_recording_flexibility_flags() {
+        let args = Args::try_parse_from([
+            "Wayutils-Screen",
+            "--record",
+            "--fullscreen",
+            "--monitor",
+            "2",
+            "--delay",
+            "3s",
+            "--duration",
+            "1m",
+            "--no-audio",
+        ])
+        .unwrap();
+        assert_eq!(args.monitor, Some(2));
+        assert_eq!(args.delay, Some(Duration::from_secs(3)));
+        assert_eq!(args.duration, Some(Duration::from_secs(60)));
+        assert!(args.no_audio && !args.audio);
+        assert!(Args::try_parse_from(["Wayutils-Screen", "--monitor", "0"]).is_err());
+        assert!(Args::try_parse_from(["Wayutils-Screen", "--audio", "--no-audio"]).is_err());
     }
 
     #[test]

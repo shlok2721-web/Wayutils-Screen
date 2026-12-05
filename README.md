@@ -132,6 +132,10 @@ Open a screenshot in the built-in doodle and crop editor:
 
 - Record a selected screen region, the full screen, or (from the preview's **Record** button) the exact region a scrolling capture just used.
 - Set the output frame rate and resolution, or leave both to `config.toml`'s `[recording]` defaults.
+- Pick a monitor for fullscreen recording with `--monitor N` (1 = leftmost/topmost). With several monitors and no `--monitor`, you are asked to click the one to record.
+- Get ready first with `--delay 3s` (countdown before the first frame), or stop automatically with `--duration 30s` (paused time doesn't count).
+- Override audio per run with `--audio` / `--no-audio`, regardless of `config.toml`.
+- The on-screen toolbar is a compact centred pill kept inside the screen, so it is visible and reachable for fullscreen recordings too.
 - Optionally capture system audio (`[recording] audio = true` in `config.toml`) and mux it into the video.
 - Encode MP4 video through the external `ffmpeg` executable.
 - Use the three-button toolbar on the recording border: **Save** finalizes the video, **Pause / Resume** suspends and continues capture without ending the session, and **Quit** discards the recording. While the border overlay has keyboard focus, **Space** toggles pause/resume, **Ctrl+S** saves, and **Ctrl+Q** discards. Enter or Ctrl+C in the terminal that launched the recording still ask whether to save or discard. The recording is written to a scratch file first, so discarding never touches the real output path, and a desktop notification is sent once `ffmpeg` finishes encoding (when `notify-send` is available).
@@ -371,6 +375,12 @@ Record the full screen at 1280×720 and 30 FPS:
 Wayutils-Screen --record --fullscreen --resolution 1280x720 --fps 30
 ```
 
+Record the second monitor after a 3-second countdown, for at most one minute, without audio:
+
+```bash
+Wayutils-Screen --record --fullscreen --monitor 2 --delay 3s --duration 1m --no-audio
+```
+
 Press **Enter** in an interactive terminal or **Ctrl+C** to stop recording. By default, recordings are written under `~/Videos/Wayutils-Screen/`.
 
 ---
@@ -440,6 +450,21 @@ Options:
       With --record, set the recording frame rate. Falls back to
       config.toml's [recording] fps, then to 12.
 
+      --monitor <N>
+      With --record and fullscreen, record monitor N (1 = leftmost/topmost).
+      Without it, one monitor is used directly; with several you are asked
+      to click the monitor to record.
+
+      --delay <DURATION>
+      With --record, wait this long (e.g. 3s) before the first frame.
+
+      --duration <DURATION>
+      With --record, stop and save automatically after this long
+      (e.g. 30s, 2m). Time spent paused does not count.
+
+      --audio / --no-audio
+      With --record, force system audio on or off, overriding config.toml.
+
   -h, --help
       Print help.
 ```
@@ -479,7 +504,11 @@ In an interactive terminal, enter one command per line:
 | `s` | Save the stitched image |
 | `c` | Copy the image to the clipboard |
 | `p` | Pause or resume capture |
+| `e` | Finish and open the result in the editor |
+| `r` | Finish and record the same region as a video |
 | `q` | Cancel capture |
+
+For a **fullscreen** scrolling capture there is no room beside the region for the preview panel (it would be captured along with the content), so no panel or Record button is shown. A notification explains this, and `r` / `e` in the terminal give you Record and Edit; stopping scrolling still auto-finishes.
 
 With `--no-preview`, the idle timeout is enabled by default (two seconds) unless another duration is supplied.
 

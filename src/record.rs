@@ -24,7 +24,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Local;
 use image::imageops::FilterType;
 use image::RgbaImage;
@@ -55,8 +55,8 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
 /// `config.toml`'s `[recording] mode = "fullscreen"` still overrides this,
 /// same as it would for a fresh `--record` invocation.
 pub fn run_region(args: &Args, config: &Config, region: Region) -> Result<()> {
-    let region = if matches!(config.record_mode, RecordMode::Fullscreen) {
-        fullscreen_region().unwrap_or(region)
+    let region = if args.fullscreen || matches!(config.record_mode, RecordMode::Fullscreen) {
+        fullscreen_region(args.monitor).unwrap_or(region)
     } else {
         region
     };
@@ -69,6 +69,10 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
             "ffmpeg was not found in PATH; video recording needs the `ffmpeg` binary installed \
              (only used as an external process, not linked into Wayutils-Screen)"
         );
+    }
+
+    if let Some(delay) = args.delay {
+        countdown(delay);
     }
 
     log::info!(
@@ -122,7 +126,17 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
     out_w = round_down_even(out_w).max(2);
     out_h = round_down_even(out_h).max(2);
     let fps = args.fps.or(config.record_fps).unwrap_or(12).max(1);
-    let capture_audio = config.record_audio;
+    // --audio / --no-audio beat config.toml's [recording] audio.
+    let capture_audio = if args.no_audio {
+        false
+    } else if args.audio {
+        true
+    } else {
+        config.record_audio
+    };
+    let max_frames = args
+        .duration
+        .map(|d| (d.as_secs_f64() * fps as f64).ceil() as u64);
 
     let mut child = spawn_ffmpeg(
         &temp_path,
@@ -191,6 +205,12 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
             break;
         }
         frame_count += 1;
+
+        // --duration counts recorded frames, so time spent paused is free.
+        if max_frames.is_some_and(|max| frame_count >= max) {
+            explicit_decision = Some(SaveDecision::Save);
+            break;
+        }
 
         let elapsed = tick_start.elapsed();
         if elapsed < frame_interval {
@@ -296,6 +316,18 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
     Ok(())
 }
 
+/// Prints a one-line-per-second countdown before recording starts.
+fn countdown(total: Duration) {
+    let mut remaining = total;
+    let step = Duration::from_secs(1);
+    while remaining > Duration::ZERO {
+        eprintln!("Recording starts in {:.0}s...", remaining.as_secs_f64().ceil());
+        let nap = remaining.min(step);
+        thread::sleep(nap);
+        remaining -= nap;
+    }
+}
+
 enum SaveDecision {
     Save,
     Discard,
@@ -346,7 +378,7 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
 
 /// Best-effort desktop notification; silently does nothing if `notify-send`
 /// isn't installed (not every Wayland desktop ships it).
-fn notify(summary: &str, body: &str) {
+pub(crate) fn notify(summary: &str, body: &str) {
     if which("notify-send").is_none() {
         return;
     }
@@ -490,8 +522,7 @@ fn spawn_ffmpeg(
 /// shared with the screenshot flow.
 fn resolve_record_region(args: &Args, config: &Config) -> Result<Region> {
     if args.fullscreen || matches!(config.record_mode, RecordMode::Fullscreen) {
-        return fullscreen_region()
-            .ok_or_else(|| anyhow!("no outputs detected for fullscreen recording"));
+        return fullscreen_region(args.monitor);
     }
 
     match args.slurp_output() {
@@ -503,10 +534,38 @@ fn resolve_record_region(args: &Args, config: &Config) -> Result<Region> {
     }
 }
 
-fn fullscreen_region() -> Option<Region> {
-    let outputs = crate::overlay::probe_output_rects().unwrap_or_default();
-    let output = outputs.first()?;
-    Some(Region {
+/// Picks the monitor to record for fullscreen mode.
+///
+/// * `--monitor N` selects the Nth output (1-based, ordered left-to-right then
+///   top-to-bottom so the numbering is stable between runs).
+/// * With a single output it is used directly.
+/// * With several outputs and no `--monitor`, you are asked to click the
+///   monitor to record (`slurp -o`); if that is unavailable the first output
+///   is used.
+fn fullscreen_region(monitor: Option<usize>) -> Result<Region> {
+    let mut outputs = crate::overlay::probe_output_rects().unwrap_or_default();
+    outputs.sort_by_key(|o| (o.x, o.y));
+    if outputs.is_empty() {
+        bail!("no outputs detected for fullscreen recording");
+    }
+
+    let index = match (monitor, outputs.len()) {
+        (Some(n), len) => match monitor_slot(n, len) {
+            Some(i) => i,
+            None => bail!("--monitor {n} is out of range: {len} monitor(s) detected"),
+        },
+        (None, 1) => 0,
+        (None, _) => {
+            if let Ok(region) = select_output_region() {
+                return Ok(region);
+            }
+            log::warn!("monitor selection unavailable; recording the first output");
+            0
+        }
+    };
+
+    let output = outputs[index];
+    Ok(Region {
         raw: format!(
             "{},{} {}x{}",
             output.x, output.y, output.width, output.height
@@ -516,6 +575,30 @@ fn fullscreen_region() -> Option<Region> {
         w: output.width.max(0) as u32,
         h: output.height.max(0) as u32,
     })
+}
+
+/// Maps a 1-based `--monitor` number to an index into `len` outputs.
+fn monitor_slot(n: usize, len: usize) -> Option<usize> {
+    if n >= 1 && n <= len {
+        Some(n - 1)
+    } else {
+        None
+    }
+}
+
+/// Asks the user to click the monitor to record (`slurp -o`).
+fn select_output_region() -> Result<Region> {
+    eprintln!("Click the monitor you want to record...");
+    let output = Command::new("slurp")
+        .args(["-o", "-f", "%x,%y %wx%h"])
+        .process_group(0)
+        .output()
+        .context("failed to run slurp")?;
+    if !output.status.success() {
+        bail!("slurp exited with non-zero status");
+    }
+    let raw = String::from_utf8(output.stdout)?.trim().to_string();
+    region_from_slurp_output(&raw)
 }
 
 /// Resolves the final `.mp4` output path, mirroring `output::save_image`'s
@@ -597,6 +680,14 @@ mod tests {
         let configured = PathBuf::from("/tmp/wss-test-video-dir");
         let path = resolve_video_path(None, Some(&configured)).unwrap();
         assert_eq!(path.parent(), Some(configured.as_path()));
+    }
+
+    #[test]
+    fn monitor_numbers_are_one_based_and_range_checked() {
+        assert_eq!(monitor_slot(1, 2), Some(0));
+        assert_eq!(monitor_slot(2, 2), Some(1));
+        assert_eq!(monitor_slot(3, 2), None);
+        assert_eq!(monitor_slot(0, 2), None);
     }
 
     #[test]

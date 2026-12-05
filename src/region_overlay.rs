@@ -151,6 +151,55 @@ fn recording_toolbar_icons() -> &'static [Option<image::RgbaImage>; 3] {
     })
 }
 
+/// Width of one toolbar button (Save / Pause / Quit).
+const TOOLBAR_BUTTON_W: u32 = 64;
+/// Gap between the toolbar and the bottom edge of the recorded area.
+const TOOLBAR_MARGIN: u32 = 10;
+
+/// Position and size `(x, y, w, h)` of the compact recording toolbar inside a
+/// surface of `width` x `height`: centred along the bottom edge, so it is
+/// visible and reachable for fullscreen recordings and never spans the whole
+/// screen. Drawing, hit-testing and the input region all use this one
+/// function so they can't drift apart.
+fn toolbar_rect(width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let h = CONTROL_BAR_HEIGHT.min(height);
+    let w = (TOOLBAR_BUTTON_W * 3).min(width);
+    let x = (width - w) / 2;
+    let inset = REGION_BORDER_WIDTH + TOOLBAR_MARGIN;
+    let y = height.saturating_sub(h + inset);
+    (x, y, w, h)
+}
+
+/// Which toolbar button (0 = Save, 1 = Pause/Resume, 2 = Quit) is at the
+/// surface-local point `(px, py)`, if any.
+fn toolbar_button_at(width: u32, height: u32, px: f64, py: f64) -> Option<u32> {
+    let (x, y, w, h) = toolbar_rect(width, height);
+    if px < x as f64 || px >= (x + w) as f64 || py < y as f64 || py >= (y + h) as f64 {
+        return None;
+    }
+    let segment = (w / 3).max(1);
+    Some((((px - x as f64) as u32) / segment).min(2))
+}
+
+/// Fits the overlay surface inside its output. A fullscreen recording would
+/// otherwise ask for `output + 2 * border` pixels at a negative margin, which
+/// compositors clamp or reject, pushing the bottom toolbar off-screen.
+/// Returns `(width, height, margin_top, margin_left)`.
+fn clamp_overlay_to_output(
+    width: u32,
+    height: u32,
+    margin_top: i32,
+    margin_left: i32,
+    out_w: i32,
+    out_h: i32,
+) -> (u32, u32, i32, i32) {
+    let width = width.min(out_w.max(1) as u32);
+    let height = height.min(out_h.max(1) as u32);
+    let top = margin_top.clamp(0, (out_h - height as i32).max(0));
+    let left = margin_left.clamp(0, (out_w - width as i32).max(0));
+    (width, height, top, left)
+}
+
 fn draw_recording_toolbar(
     canvas: &mut [u8],
     width: u32,
@@ -158,14 +207,13 @@ fn draw_recording_toolbar(
     hover: Option<u32>,
     paused: bool,
 ) {
-    let bar_h = CONTROL_BAR_HEIGHT.min(height);
-    let bar_y = height.saturating_sub(bar_h);
-    fill_rect(canvas, width, 0, bar_y, width, bar_h, [24, 24, 28, 245]);
-    let segment = (width / 3).max(1);
+    let (tx, ty, tw, th) = toolbar_rect(width, height);
+    fill_rect(canvas, width, tx, ty, tw, th, [24, 24, 28, 245]);
+    let segment = (tw / 3).max(1);
     let icons = recording_toolbar_icons();
     for index in 0..3u32 {
-        let x0 = index * segment;
-        let x1 = if index == 2 { width } else { (index + 1) * segment };
+        let x0 = tx + index * segment;
+        let x1 = if index == 2 { tx + tw } else { tx + (index + 1) * segment };
         let bg = if hover == Some(index) {
             [250, 249, 255, 255]
         } else {
@@ -175,15 +223,15 @@ fn draw_recording_toolbar(
             canvas,
             width,
             x0 + 3,
-            bar_y + 3,
+            ty + 3,
             x1.saturating_sub(x0 + 6),
-            bar_h.saturating_sub(6),
+            th.saturating_sub(6),
             bg,
         );
         if index == 1 && paused {
             // Replace the pause glyph with a simple play triangle on resume.
             let cx = x0 + (x1 - x0) / 2;
-            let cy = bar_y + bar_h / 2;
+            let cy = ty + th / 2;
             for row in 0..14u32 {
                 let half = row / 2;
                 fill_rect(
@@ -198,7 +246,7 @@ fn draw_recording_toolbar(
             }
         } else if let Some(icon) = &icons[index as usize] {
             let ix = x0 + (x1 - x0).saturating_sub(24) / 2;
-            let iy = bar_y + bar_h.saturating_sub(24) / 2;
+            let iy = ty + th.saturating_sub(24) / 2;
             for sy in 0..24u32 {
                 for sx in 0..24u32 {
                     let px = icon.get_pixel(sx, sy).0;
@@ -638,30 +686,25 @@ impl PointerHandler for RegionBorder {
             match event.kind {
                 PointerEventKind::Press { .. } => {
                     let (x, y) = event.position;
-                    let toolbar_y = self.height.saturating_sub(CONTROL_BAR_HEIGHT) as f64;
-                    if y >= toolbar_y && y < self.height as f64 && x >= 0.0 && x < self.width as f64 {
-                        let segment = (self.width / 3).max(1);
-                        let index = ((x as u32) / segment).min(2);
-                        if let Some(tx) = &self.command_tx {
-                            let command = match index {
-                                0 => RecordingCommand::Save,
-                                1 => RecordingCommand::TogglePause,
-                                _ => RecordingCommand::Discard,
-                            };
-                            let _ = tx.send(command);
-                            if index == 1 {
-                                self.paused = !self.paused;
-                                self.draw(qh);
-                            }
+                    if let (Some(index), Some(tx)) = (
+                        toolbar_button_at(self.width, self.height, x, y),
+                        &self.command_tx,
+                    ) {
+                        let command = match index {
+                            0 => RecordingCommand::Save,
+                            1 => RecordingCommand::TogglePause,
+                            _ => RecordingCommand::Discard,
+                        };
+                        let _ = tx.send(command);
+                        if index == 1 {
+                            self.paused = !self.paused;
+                            self.draw(qh);
                         }
                     }
                 }
                 PointerEventKind::Motion { .. } => {
                     let (x, y) = event.position;
-                    let toolbar_y = self.height.saturating_sub(CONTROL_BAR_HEIGHT) as f64;
-                    let hover = if y >= toolbar_y && y < self.height as f64 && x >= 0.0 && x < self.width as f64 {
-                        Some((((x as u32) / (self.width / 3).max(1)).min(2)))
-                    } else { None };
+                    let hover = toolbar_button_at(self.width, self.height, x, y);
                     if hover != self.hover_button {
                         self.hover_button = hover;
                         self.draw(qh);
@@ -764,12 +807,26 @@ fn run_region_overlay(
     );
 
     let border = REGION_BORDER_WIDTH;
-    let width = region.w + border * 2;
-    let height = region.h + border * 2;
+    let mut width = region.w + border * 2;
+    let mut height = region.h + border * 2;
 
     let output_origin = selected_output_rect
         .map(|rect| (rect.x, rect.y))
         .unwrap_or((0, 0));
+    let mut margin_top = region.y - output_origin.1 - border as i32;
+    let mut margin_left = region.x - output_origin.0 - border as i32;
+    if let Some(rect) = selected_output_rect {
+        // Keep the surface (and so the toolbar) inside the output; matters
+        // for fullscreen and edge-to-edge regions.
+        (width, height, margin_top, margin_left) = clamp_overlay_to_output(
+            width,
+            height,
+            margin_top,
+            margin_left,
+            rect.width,
+            rect.height,
+        );
+    }
 
     layer.set_anchor(Anchor::TOP | Anchor::LEFT);
     layer.set_keyboard_interactivity(if wants_keyboard {
@@ -783,24 +840,16 @@ fn run_region_overlay(
         KeyboardInteractivity::None
     });
     layer.set_exclusive_zone(-1);
-    layer.set_margin(
-        region.y - output_origin.1 - border as i32,
-        0,
-        0,
-        region.x - output_origin.0 - border as i32,
-    );
+    layer.set_margin(margin_top, 0, 0, margin_left);
     layer.set_size(width, height);
 
     let input_region = compositor.wl_compositor().create_region(&qh, ());
     if wants_keyboard {
         // The selected capture interior stays click-through except for the
-        // narrow toolbar along its bottom edge. Keeping the toolbar inside
-        // the overlay also makes it visible for fullscreen recordings.
-        let (w, h, b) = (width as i32, height as i32, border as i32);
-        input_region.add(0, 0, w, b);
-        input_region.add(0, 0, b, h);
-        input_region.add(w - b, 0, b, h);
-        input_region.add(0, h - CONTROL_BAR_HEIGHT as i32, w, CONTROL_BAR_HEIGHT as i32);
+        // compact toolbar. Keeping the toolbar inside the overlay also makes
+        // it visible for fullscreen recordings.
+        let (tx, ty, tw, th) = toolbar_rect(width, height);
+        input_region.add(tx as i32, ty as i32, tw as i32, th as i32);
     }
     layer.wl_surface().set_input_region(Some(&input_region));
     layer.commit();
@@ -869,5 +918,58 @@ fn fill_rect(canvas: &mut [u8], canvas_width: u32, x: u32, y: u32, w: u32, h: u3
                 canvas[idx + 3] = color[3];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_surface_is_clamped_to_the_output() {
+        let b = REGION_BORDER_WIDTH;
+        let (w, h, top, left) =
+            clamp_overlay_to_output(1920 + b * 2, 1080 + b * 2, -(b as i32), -(b as i32), 1920, 1080);
+        assert_eq!((w, h, top, left), (1920, 1080, 0, 0));
+    }
+
+    #[test]
+    fn inner_region_is_left_alone() {
+        assert_eq!(
+            clamp_overlay_to_output(404, 304, 98, 198, 1920, 1080),
+            (404, 304, 98, 198)
+        );
+    }
+
+    #[test]
+    fn toolbar_sits_inside_the_surface_even_when_fullscreen() {
+        let (w, h) = (1920, 1080);
+        let (x, y, tw, th) = toolbar_rect(w, h);
+        assert!(x + tw <= w && y + th <= h);
+        assert_eq!(x, (w - tw) / 2, "toolbar is centred");
+        assert!(tw < w / 4, "toolbar is compact, not full-width");
+    }
+
+    #[test]
+    fn toolbar_hit_testing_matches_the_drawn_rect() {
+        let (w, h) = (1920, 1080);
+        let (x, y, tw, th) = toolbar_rect(w, h);
+        assert_eq!(toolbar_button_at(w, h, x as f64 + 1.0, y as f64 + 1.0), Some(0));
+        assert_eq!(
+            toolbar_button_at(w, h, (x + tw / 2) as f64, (y + th / 2) as f64),
+            Some(1)
+        );
+        assert_eq!(
+            toolbar_button_at(w, h, (x + tw - 1) as f64, (y + th - 1) as f64),
+            Some(2)
+        );
+        assert_eq!(toolbar_button_at(w, h, 5.0, 5.0), None);
+        assert_eq!(toolbar_button_at(w, h, (x + tw) as f64, y as f64), None);
+    }
+
+    #[test]
+    fn toolbar_survives_tiny_regions() {
+        let (x, y, tw, th) = toolbar_rect(40, 20);
+        assert!(x + tw <= 40 && y + th <= 20);
     }
 }

@@ -70,6 +70,14 @@ pub fn run(args: Args, config: Config) -> Result<()> {
     let mut auto_save_idle = args.effective_auto_save_idle();
     if !panel_room {
         log::info!("【预览浮层】【跳过】选区周围没有空间，不显示面板；滚动空闲后将自动完成");
+        // Tell the user *why* there are no buttons (typically a fullscreen
+        // selection: the panel would otherwise be drawn over, and captured
+        // with, the content) and how to reach Record anyway.
+        crate::record::notify(
+            "Wayutils-Screen",
+            "Fullscreen capture: no room for the control panel. Stop scrolling to auto-finish, \
+             or use the terminal (r = record, e = edit).",
+        );
         if auto_save_idle.is_none() {
             // Without a panel there is no button to finish with.
             auto_save_idle = Some(DEFAULT_NO_PREVIEW_IDLE_DURATION);
@@ -715,11 +723,11 @@ fn attach_fallback_controls(
     if !stdin_used_for_region && io::stdin().is_terminal() {
         if auto_save_enabled {
             eprintln!(
-                "Preview overlay disabled. Scrolling will auto-finish after idle, or type a command and press Enter: s save, c copy, p pause, q cancel"
+                "Preview overlay disabled. Scrolling will auto-finish after idle, or type a command and press Enter: s save, c copy, e edit, r record this region, p pause, q cancel"
             );
         } else {
             eprintln!(
-                "Preview overlay is unavailable. Type a command and press Enter: s save, c copy, p pause, q cancel"
+                "Preview overlay is unavailable. Type a command and press Enter: s save, c copy, e edit, r record this region, p pause, q cancel"
             );
         }
         return FallbackControls {
@@ -763,12 +771,18 @@ fn spawn_stdin_commands(tx: mpsc::Sender<UserCommand>) -> thread::JoinHandle<()>
                 "s" | "S" => UserCommand::Save,
                 "c" | "C" => UserCommand::Copy,
                 "p" | "P" => UserCommand::TogglePause,
+                "e" | "E" => UserCommand::Edit,
+                "r" | "R" => UserCommand::Record,
                 "q" | "Q" => UserCommand::Cancel,
                 _ => continue,
             };
             let done = matches!(
                 command,
-                UserCommand::Save | UserCommand::Copy | UserCommand::Cancel
+                UserCommand::Save
+                    | UserCommand::Copy
+                    | UserCommand::Edit
+                    | UserCommand::Record
+                    | UserCommand::Cancel
             );
             if tx.send(command).is_err() || done {
                 break;
