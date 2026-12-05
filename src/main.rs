@@ -2,7 +2,9 @@ mod capture;
 mod cli;
 mod config;
 mod constants;
+mod ctl;
 mod editor;
+mod hotkeys;
 mod idle_finish;
 mod opencv_compat;
 mod output;
@@ -23,6 +25,10 @@ fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse_args();
     let config = Config::load();
+
+    if let Some(action) = args.ctl {
+        return ctl::send(action);
+    }
 
     if args.edit {
         let target = match args.edit_target() {

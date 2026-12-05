@@ -302,6 +302,9 @@ fn select_output_for_region(region: &Region, outputs: &[OutputRect]) -> Option<O
 
 pub struct RegionOverlay {
     stop_flag: Arc<AtomicBool>,
+    /// Pause state pushed in from outside (hotkeys), so the toolbar glyph
+    /// stays in sync no matter how the recording was paused.
+    paused_flag: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -328,9 +331,13 @@ impl RegionOverlay {
         let stop_clone = stop_flag.clone();
         let ready = Arc::new(AtomicBool::new(false));
         let ready_clone = ready.clone();
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let paused_clone = paused_flag.clone();
 
         let handle = thread::spawn(move || {
-            if let Err(err) = run_region_overlay(region, stop_clone, ready_clone, command_tx) {
+            if let Err(err) =
+                run_region_overlay(region, stop_clone, ready_clone, command_tx, paused_clone)
+            {
                 log::warn!("region overlay failed: {err}");
             }
         });
@@ -342,8 +349,14 @@ impl RegionOverlay {
 
         Ok(Self {
             stop_flag,
+            paused_flag,
             handle: Some(handle),
         })
+    }
+
+    /// Updates the toolbar's pause/resume glyph.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused_flag.store(paused, Ordering::Relaxed);
     }
 
     /// Stops the region overlay thread and joins it.
@@ -755,6 +768,7 @@ fn run_region_overlay(
     stop_flag: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     command_tx: Option<mpsc::Sender<RecordingCommand>>,
+    paused_flag: Arc<AtomicBool>,
 ) -> Result<()> {
     log::info!("Starting region overlay thread");
     let conn = Connection::connect_to_env().context("failed to connect to Wayland")?;
@@ -867,9 +881,21 @@ fn run_region_overlay(
 
     ready.store(true, Ordering::Relaxed);
 
+    let mut last_paused_flag = false;
     loop {
         if stop_flag.load(Ordering::Relaxed) || border_state.exit {
             break;
+        }
+
+        // Only react to *changes* of the external flag, so a click that has
+        // just toggled the glyph isn't undone before the recorder catches up.
+        let wanted = paused_flag.load(Ordering::Relaxed);
+        if wanted != last_paused_flag {
+            last_paused_flag = wanted;
+            if wanted != border_state.paused {
+                border_state.paused = wanted;
+                border_state.draw(&qh);
+            }
         }
 
         event_queue

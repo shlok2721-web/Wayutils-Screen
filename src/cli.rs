@@ -26,6 +26,63 @@ pub enum Algorithm {
     Band,
 }
 
+/// An action that can be sent to the running session, either by a global
+/// hotkey or by `Wayutils-Screen --ctl <action>` (bind that command in your
+/// compositor config to get permanent shortcuts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CtlAction {
+    /// Copy the stitched image to the clipboard (Ctrl+Shift+C)
+    Copy,
+    /// Save the screenshot / finish and save the recording (Ctrl+Shift+S)
+    Save,
+    /// Finish and open the editor (Ctrl+Shift+E)
+    Edit,
+    /// Finish and record the same region (Ctrl+Shift+R)
+    Record,
+    /// Pause or resume (Ctrl+Shift+P)
+    Pause,
+    /// Quit without saving (Ctrl+Shift+Q)
+    Quit,
+}
+
+impl CtlAction {
+    /// Wire/CLI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            CtlAction::Copy => "copy",
+            CtlAction::Save => "save",
+            CtlAction::Edit => "edit",
+            CtlAction::Record => "record",
+            CtlAction::Pause => "pause",
+            CtlAction::Quit => "quit",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "copy" => Some(CtlAction::Copy),
+            "save" => Some(CtlAction::Save),
+            "edit" => Some(CtlAction::Edit),
+            "record" => Some(CtlAction::Record),
+            "pause" => Some(CtlAction::Pause),
+            "quit" => Some(CtlAction::Quit),
+            _ => None,
+        }
+    }
+
+    /// Hotkey letter: Ctrl+Shift+<letter>.
+    pub fn key(self) -> char {
+        match self {
+            CtlAction::Copy => 'c',
+            CtlAction::Save => 's',
+            CtlAction::Edit => 'e',
+            CtlAction::Record => 'r',
+            CtlAction::Pause => 'p',
+            CtlAction::Quit => 'q',
+        }
+    }
+}
+
 /// Screen capture backend.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
@@ -133,6 +190,15 @@ pub struct Args {
     /// With --record, do not capture system audio (overrides config.toml).
     #[arg(long)]
     pub no_audio: bool,
+
+    /// Send an action to the already-running session and exit. Bind e.g.
+    /// `Wayutils-Screen --ctl copy` to a key in your compositor config.
+    #[arg(long, value_enum, value_name = "ACTION")]
+    pub ctl: Option<CtlAction>,
+
+    /// Do not register global Ctrl+Shift+<C/S/E/R/P/Q> hotkeys.
+    #[arg(long)]
+    pub no_hotkeys: bool,
 }
 
 impl Args {
@@ -230,6 +296,7 @@ const VALUE_OPTS: &[&str] = &[
     "--monitor",
     "--delay",
     "--duration",
+    "--ctl",
 ];
 
 /// Rearranges argv so recognized flags/options come before positional
@@ -506,6 +573,25 @@ mod tests {
         assert!(args.no_audio && !args.audio);
         assert!(Args::try_parse_from(["Wayutils-Screen", "--monitor", "0"]).is_err());
         assert!(Args::try_parse_from(["Wayutils-Screen", "--audio", "--no-audio"]).is_err());
+    }
+
+    #[test]
+    fn ctl_actions_round_trip_and_parse() {
+        use super::CtlAction;
+        let args = Args::try_parse_from(["Wayutils-Screen", "--ctl", "copy"]).unwrap();
+        assert_eq!(args.ctl, Some(CtlAction::Copy));
+        for a in [
+            CtlAction::Copy,
+            CtlAction::Save,
+            CtlAction::Edit,
+            CtlAction::Record,
+            CtlAction::Pause,
+            CtlAction::Quit,
+        ] {
+            assert_eq!(CtlAction::from_name(a.name()), Some(a));
+        }
+        assert_eq!(CtlAction::Copy.key(), 'c');
+        assert_eq!(CtlAction::from_name("nope"), None);
     }
 
     #[test]

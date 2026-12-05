@@ -112,6 +112,27 @@ Keyboard shortcuts work the same overlay: **Ctrl+S** saves, **Ctrl+C** copies, *
 
 If the preview cannot be created, fallback controls may be provided by the GNOME helper or an interactive terminal (type `s`, `c`, `p` or `q` and press Enter).
 
+### Global hotkeys
+
+While a capture or recording session is running, these shortcuts work **without keyboard focus**, and are released when it ends:
+
+| Shortcut | Screenshot session | Recording |
+|---|---|---|
+| `Ctrl+Shift+C` | Copy | - |
+| `Ctrl+Shift+S` | Save | Save |
+| `Ctrl+Shift+E` | Edit | - |
+| `Ctrl+Shift+R` | Record this region | - |
+| `Ctrl+Shift+P` | Pause / resume | Pause / resume |
+| `Ctrl+Shift+Q` | Quit | Quit (discard) |
+
+Wayland has no universal global-key grab, so the best available method is used:
+
+- **Hyprland** and **Sway**: temporary key bindings, removed on exit. (Hyprland: any existing bind on the same keys is unbound; `hyprctl reload` restores it.)
+- **KDE Plasma, GNOME 48+** and other desktops with the `GlobalShortcuts` portal: registered through the portal. The desktop may ask you to confirm the first time and lets you rebind them in its settings.
+- **Anything else** (niri, river, ...): bind the command yourself, permanently, in your compositor config - e.g. `Wayutils-Screen --ctl copy`. Actions: `copy`, `save`, `edit`, `record`, `pause`, `quit`.
+
+These keys take over the same shortcuts in other apps (e.g. terminal copy on `Ctrl+Shift+C`) while the session runs. Use `--no-hotkeys` to turn them off.
+
 ### Image editor
 
 Open a screenshot in the built-in doodle and crop editor:
@@ -445,6 +466,12 @@ Options:
       With --record, scale the output video to this resolution (e.g. 1280x720).
       Falls back to config.toml's [recording] resolution, then to the
       captured region's own size.
+
+      --ctl <ACTION>
+      Send copy|save|edit|record|pause|quit to the running session and exit.
+
+      --no-hotkeys
+      Do not register the global Ctrl+Shift+C/S/E/R/P/Q hotkeys.
 
       --fps <FPS>
       With --record, set the recording frame rate. Falls back to

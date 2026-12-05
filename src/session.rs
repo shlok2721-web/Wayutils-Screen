@@ -7,7 +7,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use image::RgbaImage;
 
 use crate::capture::{read_region_from_stdin, region_from_slurp_output, select_region, Capturer};
-use crate::cli::{Algorithm, Args, DEFAULT_NO_PREVIEW_IDLE_DURATION};
+use crate::cli::{Algorithm, Args, CtlAction, DEFAULT_NO_PREVIEW_IDLE_DURATION};
+use crate::hotkeys::{self, HotkeyMode};
 use crate::config::Config;
 use crate::idle_finish::IdleAutoFinish;
 use crate::output::{copy_to_clipboard, save_image};
@@ -63,6 +64,28 @@ pub fn run(args: Args, config: Config) -> Result<()> {
     let state = Arc::new(Mutex::new(StitchState::default()));
 
     let (command_tx, command_rx) = mpsc::channel();
+
+    // Global Ctrl+Shift+C/S/E/R/P/Q, active without focus until this session
+    // ends (dropped below, before Edit/Record take over).
+    let session_hotkeys = if args.no_hotkeys {
+        None
+    } else {
+        let tx = command_tx.clone();
+        Some(hotkeys::start(
+            HotkeyMode::Capture,
+            Arc::new(move |action| {
+                let command = match action {
+                    CtlAction::Copy => UserCommand::Copy,
+                    CtlAction::Save => UserCommand::Save,
+                    CtlAction::Edit => UserCommand::Edit,
+                    CtlAction::Record => UserCommand::Record,
+                    CtlAction::Pause => UserCommand::TogglePause,
+                    CtlAction::Quit => UserCommand::Cancel,
+                };
+                let _ = tx.send(command);
+            }),
+        ))
+    };
 
     // If the region leaves no free space for the panel, skip it entirely
     // rather than drawing it over the region where it would be captured.
@@ -147,6 +170,7 @@ pub fn run(args: Args, config: Config) -> Result<()> {
     if let Some(ref mut overlay) = region_overlay {
         overlay.stop();
     }
+    drop(session_hotkeys);
 
     match result? {
         PostAction::None => Ok(()),

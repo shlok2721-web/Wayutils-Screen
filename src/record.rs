@@ -30,7 +30,8 @@ use image::imageops::FilterType;
 use image::RgbaImage;
 
 use crate::capture::{read_region_from_stdin, region_from_slurp_output, select_region, Capturer};
-use crate::cli::Args;
+use crate::cli::{Args, CtlAction};
+use crate::hotkeys::{self, HotkeyMode};
 use crate::config::{Config, RecordMode};
 use crate::region_overlay::RegionOverlay;
 use crate::types::{RecordingCommand, Region};
@@ -155,8 +156,33 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
     install_sigint_handler();
     let stop_from_stdin = spawn_stdin_stop_watcher();
 
+    // Global Ctrl+Shift+S (save), Ctrl+Shift+P (pause/resume) and
+    // Ctrl+Shift+Q (quit and discard), working without focus for as long as
+    // the recording runs.
+    let (hotkey_tx, hotkey_rx) = mpsc::channel::<RecordingCommand>();
+    let mut recording_hotkeys = if args.no_hotkeys {
+        None
+    } else {
+        Some(hotkeys::start(
+            HotkeyMode::Recording,
+            Arc::new(move |action| {
+                let command = match action {
+                    CtlAction::Save => RecordingCommand::Save,
+                    CtlAction::Pause => RecordingCommand::TogglePause,
+                    CtlAction::Quit => RecordingCommand::Discard,
+                    _ => return,
+                };
+                let _ = hotkey_tx.send(command);
+            }),
+        ))
+    };
+    let mut command_sources: Vec<&mpsc::Receiver<RecordingCommand>> = vec![&hotkey_rx];
+    if let Some(rx) = recording_rx.as_ref() {
+        command_sources.push(rx);
+    }
+
     eprintln!(
-        "Recording {}x{} @ {}fps{} - use the on-screen Save / Pause / Quit controls, or press Enter/Ctrl+C here to stop and be asked",
+        "Recording {}x{} @ {}fps{} - use the on-screen Save / Pause / Quit controls or Ctrl+Shift+S / P / Q anywhere, or press Enter/Ctrl+C here to stop and be asked",
         capture_w,
         capture_h,
         fps,
@@ -184,9 +210,14 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
     let mut consecutive_capture_failures: u32 = 0;
 
     loop {
-        if let Some(decision) = poll_stop(&stop_from_stdin, recording_rx.as_ref(), &mut child, &mut paused) {
+        if let Some(decision) = poll_stop(&stop_from_stdin, &command_sources, &mut child, &mut paused) {
             explicit_decision = decision;
             break;
+        }
+        // Keep the toolbar's pause/resume glyph right whichever way (click,
+        // Space, global hotkey) the recording was paused.
+        if let Some(ref overlay) = border {
+            overlay.set_paused(paused);
         }
         if paused {
             thread::sleep(Duration::from_millis(20));
@@ -217,7 +248,7 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
             thread::sleep(frame_interval - elapsed);
         }
 
-        if let Some(decision) = poll_stop(&stop_from_stdin, recording_rx.as_ref(), &mut child, &mut paused) {
+        if let Some(decision) = poll_stop(&stop_from_stdin, &command_sources, &mut child, &mut paused) {
             explicit_decision = decision;
             break;
         }
@@ -266,6 +297,8 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
     if let Some(ref mut overlay) = border {
         overlay.stop();
     }
+    // Hand the Ctrl+Shift+S/P/Q keys back to the desktop: recording is over.
+    drop(recording_hotkeys.take());
     if capture_lost {
         notify(
             "Wayutils-Screen",
@@ -414,11 +447,11 @@ fn should_stop(stop_from_stdin: &Arc<AtomicBool>) -> bool {
 /// save/discard question still needs asking (see `prompt_save_or_discard`).
 fn poll_stop(
     stop_from_stdin: &Arc<AtomicBool>,
-    recording_rx: Option<&mpsc::Receiver<RecordingCommand>>,
+    command_sources: &[&mpsc::Receiver<RecordingCommand>],
     child: &mut Child,
     paused: &mut bool,
 ) -> Option<Option<SaveDecision>> {
-    if let Some(rx) = recording_rx {
+    for rx in command_sources {
         loop {
             match rx.try_recv() {
                 Ok(RecordingCommand::Save) => return Some(Some(SaveDecision::Save)),
