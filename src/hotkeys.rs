@@ -151,6 +151,19 @@ pub fn start(mode: HotkeyMode, on_action: Arc<dyn Fn(CtlAction) + Send + Sync>) 
     hotkeys
 }
 
+/// The command a compositor key runs. It is wrapped so its output lands in
+/// `$XDG_RUNTIME_DIR/wayutils-ctl.log`: when a key "does nothing" that file
+/// shows whether the command even ran and what it said.
+fn bind_command(exe: &str, action: CtlAction) -> String {
+    if exe.contains('\'') || exe.contains('"') {
+        return format!("'{exe}' --ctl {}", action.name());
+    }
+    format!(
+        "/bin/sh -c '\"{exe}\" --ctl {} >>\"${{XDG_RUNTIME_DIR:-/tmp}}/wayutils-ctl.log\" 2>&1'",
+        action.name()
+    )
+}
+
 fn compositor_binds_in_use() -> bool {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() || std::env::var_os("SWAYSOCK").is_some()
 }
@@ -349,7 +362,7 @@ fn lua_unbind_all(action: CtlAction) -> String {
 /// Registers one action through the Lua API, trying the "ignore shortcut
 /// inhibitors" flag under both names the docs use, then without it.
 fn lua_bind(exe: &str, action: CtlAction) -> Result<()> {
-    let command = lua_str(&format!("'{exe}' --ctl {}", action.name()));
+    let command = lua_str(&bind_command(exe, action));
     let key = action.key().to_ascii_uppercase();
     let mut last_err = None;
     for flags in ["{ dont_inhibit = true }", "{ bypass = true }", "{}"] {
@@ -369,7 +382,7 @@ fn lua_bind(exe: &str, action: CtlAction) -> Result<()> {
 fn keyword_bind(exe: &str, action: CtlAction) -> Result<()> {
     let combo = format!("CTRL SHIFT, {}", action.key());
     let _ = hypr_run(&["keyword", "unbind", &combo]);
-    let spec = format!("{combo}, exec, '{exe}' --ctl {}", action.name());
+    let spec = format!("{combo}, exec, {}", bind_command(exe, action));
     hypr_run(&["keyword", "bindp", &spec])
         .or_else(|_| hypr_run(&["keyword", "bind", &spec]))
         .map(|_| ())
@@ -423,7 +436,7 @@ fn sway_combo(action: CtlAction) -> String {
 
 fn bind_sway(exe: &str, actions: &'static [CtlAction]) -> Result<Cleanup> {
     for &action in actions {
-        let command = format!("'{}' --ctl {}", exe, action.name());
+        let command = bind_command(exe, action);
         let combo = sway_combo(action);
         // --inhibited: still fires while an app holds a shortcut inhibitor.
         run_ok("swaymsg", &["bindsym", "--inhibited", &combo, "exec", &command])

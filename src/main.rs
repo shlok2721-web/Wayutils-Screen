@@ -35,6 +35,7 @@ fn main() -> Result<()> {
         // No session listening means a stale compositor bind is still
         // hijacking the keys (e.g. after a crash): release them.
         if let Err(err) = ctl::send(action) {
+            eprintln!("--ctl {}: {err:#}", action.name());
             hotkeys::release_all_binds(true);
             record::notify(
                 "Wayutils-Screen",
@@ -42,6 +43,7 @@ fn main() -> Result<()> {
             );
             return Err(err);
         }
+        eprintln!("--ctl {}: sent", action.name());
         return Ok(());
     }
 

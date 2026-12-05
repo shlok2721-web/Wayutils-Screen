@@ -17,11 +17,18 @@ use anyhow::{bail, Context, Result};
 
 use crate::cli::CtlAction;
 
+/// Same path for the session and for `--ctl`, even when one of them was
+/// started by the compositor with a slimmer environment (no XDG_RUNTIME_DIR).
 pub fn socket_path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("wayutils-screen.sock")
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            let run = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+            run.is_dir().then_some(run)
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    dir.join("wayutils-screen.sock")
 }
 
 /// Client side of `--ctl <action>`.
@@ -60,7 +67,10 @@ impl Server {
                         let mut line = String::new();
                         if BufReader::new(stream).read_line(&mut line).is_ok() {
                             match CtlAction::from_name(&line) {
-                                Some(action) => on_action(action),
+                                Some(action) => {
+                                    eprintln!("Hotkey received: {}", action.name());
+                                    on_action(action)
+                                }
                                 None => log::warn!("unknown control action {:?}", line.trim()),
                             }
                         }
