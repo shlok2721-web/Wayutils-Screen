@@ -411,7 +411,7 @@ mod tests {
             .iter()
             .map(|a| a.key())
             .collect();
-        assert_eq!(keys, "cseprq");
+        assert_eq!(keys, "cserpq");
         for a in actions_for(HotkeyMode::Capture) {
             assert!(a.name().starts_with(a.key()));
         }
