@@ -319,6 +319,8 @@ pub fn parse_resolution(raw: &str) -> Result<(u32, u32), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use clap::Parser;
 
     use super::{Algorithm, Args};

@@ -262,7 +262,6 @@ fn run_with_region(args: &Args, config: &Config, region: Region) -> Result<()> {
     // otherwise wait() below would block forever on a stopped child.
     if paused {
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGCONT); }
-        paused = false;
     }
     if let Some(ref mut overlay) = border {
         overlay.stop();
