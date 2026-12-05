@@ -128,6 +128,7 @@ While a capture or recording session is running, these shortcuts work **without 
 Wayland has no universal global-key grab, so the best available method is used:
 
 - **Hyprland** (hyprlang *and* the Lua config of 0.55+, via `hyprctl eval`) and **Sway**: temporary key bindings that bypass apps' shortcut inhibitors, removed on exit. Any bind of your own on the same Ctrl+Shift keys is taken over for the duration (so your config can't also fire it), and Hyprland is reloaded afterwards to put it back. Registration is verified, and the result is printed at startup (`Global hotkeys active via ...` or the reason it failed).
+- The keys are released the moment the session ends. A tiny watchdog process also releases them if Wayutils-Screen is killed or crashes, and pressing a leftover shortcut with no session running releases it too (`hyprctl reload` always puts your own config back).
 - In a fullscreen scrolling capture, with hotkeys active the session no longer auto-saves after idling: it waits for you to press a key.
 - **KDE Plasma, GNOME 48+** and other desktops with the `GlobalShortcuts` portal: registered through the portal. The desktop may ask you to confirm the first time and lets you rebind them in its settings.
 - **Anything else** (niri, river, ...): bind the command yourself, permanently, in your compositor config - e.g. `Wayutils-Screen --ctl copy`. Actions: `copy`, `save`, `edit`, `record`, `pause`, `quit`.

@@ -26,8 +26,23 @@ fn main() -> Result<()> {
     let args = Args::parse_args();
     let config = Config::load();
 
+    if let Some(parent) = args.hotkey_watchdog {
+        hotkeys::run_watchdog(parent);
+        return Ok(());
+    }
+
     if let Some(action) = args.ctl {
-        return ctl::send(action);
+        // No session listening means a stale compositor bind is still
+        // hijacking the keys (e.g. after a crash): release them.
+        if let Err(err) = ctl::send(action) {
+            hotkeys::release_all_binds(true);
+            record::notify(
+                "Wayutils-Screen",
+                "No capture is running - its leftover hotkeys have been released.",
+            );
+            return Err(err);
+        }
+        return Ok(());
     }
 
     if args.edit {

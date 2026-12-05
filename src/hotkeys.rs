@@ -19,7 +19,8 @@
 //! recording.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -58,6 +59,8 @@ pub struct Hotkeys {
     cleanups: Vec<Box<dyn FnOnce() + Send>>,
     _server: Option<ctl::Server>,
     backend: Option<&'static str>,
+    /// Separate process that releases the keys if this one dies abnormally.
+    watchdog: Option<Child>,
 }
 
 impl Hotkeys {
@@ -73,6 +76,11 @@ impl Drop for Hotkeys {
         for cleanup in self.cleanups.drain(..) {
             cleanup();
         }
+        // Everything is released; the safety net is no longer needed.
+        if let Some(mut watchdog) = self.watchdog.take() {
+            let _ = watchdog.kill();
+            let _ = watchdog.wait();
+        }
         // `_server` drops afterwards and removes the socket.
     }
 }
@@ -84,6 +92,7 @@ pub fn start(mode: HotkeyMode, on_action: Arc<dyn Fn(CtlAction) + Send + Sync>) 
         cleanups: Vec::new(),
         _server: None,
         backend: None,
+        watchdog: None,
     };
 
     match ctl::Server::start(on_action.clone()) {
@@ -99,6 +108,12 @@ pub fn start(mode: HotkeyMode, on_action: Arc<dyn Fn(CtlAction) + Send + Sync>) 
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_else(|| "Wayutils-Screen".to_string());
+
+    // Compositor binds outlive this process unless removed, so start the
+    // watchdog *before* binding anything.
+    if compositor_binds_in_use() {
+        hotkeys.watchdog = spawn_watchdog(&exe);
+    }
 
     let (name, result): (&'static str, Result<Cleanup>) =
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
@@ -134,6 +149,64 @@ pub fn start(mode: HotkeyMode, on_action: Arc<dyn Fn(CtlAction) + Send + Sync>) 
         }
     }
     hotkeys
+}
+
+fn compositor_binds_in_use() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() || std::env::var_os("SWAYSOCK").is_some()
+}
+
+/// Starts `Wayutils-Screen --hotkey-watchdog <our pid>` in its own process
+/// group (so a terminal Ctrl+C doesn't take it down too).
+fn spawn_watchdog(exe: &str) -> Option<Child> {
+    Command::new(exe)
+        .args(["--hotkey-watchdog", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|err| log::warn!("could not start the hotkey watchdog: {err}"))
+        .ok()
+}
+
+fn process_is_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    // A zombie (exited, not yet reaped) still answers kill(pid, 0).
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat.contains(") Z"),
+        Err(_) => false,
+    }
+}
+
+/// Body of the hidden `--hotkey-watchdog <pid>` mode: wait for the session
+/// process to die, then hand the keys back to the desktop.
+pub fn run_watchdog(parent: i32) {
+    while process_is_alive(parent) {
+        thread::sleep(Duration::from_millis(400));
+    }
+    release_all_binds(true);
+}
+
+/// Removes every Wayutils-Screen compositor bind (all modes, all spellings)
+/// and optionally reloads the compositor config to restore the user's own
+/// binds that were displaced. Safe to call when nothing is bound.
+pub fn release_all_binds(reload: bool) {
+    let actions = actions_for(HotkeyMode::Capture);
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        hypr_unbind_all(actions);
+        if reload {
+            let _ = hypr_run(&["reload"]);
+        }
+    } else if std::env::var_os("SWAYSOCK").is_some() {
+        for &action in actions {
+            let _ = run_ok("swaymsg", &["unbindsym", &sway_combo(action)]);
+        }
+        if reload {
+            let _ = run_ok("swaymsg", &["reload"]);
+        }
+    }
 }
 
 type Cleanup = Box<dyn FnOnce() + Send>;
@@ -209,10 +282,55 @@ fn hypr_run(args: &[&str]) -> Result<String> {
     Ok(stdout)
 }
 
+/// `hyprctl binds` as text, judged by exit status only (a user's bind may
+/// legitimately contain words like "error").
+fn hypr_binds_text() -> Option<String> {
+    let output = Command::new("hyprctl").arg("binds").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn hypr_binds() -> Vec<HyprBind> {
-    hypr_run(&["binds"])
+    hypr_binds_text()
         .map(|text| parse_hypr_binds(&text))
         .unwrap_or_default()
+}
+
+/// Removes our binds via both the Lua and the hyprlang interface.
+fn hypr_unbind_all(actions: &[CtlAction]) {
+    for &action in actions {
+        let _ = hypr_run(&["eval", &lua_unbind_all(action)]);
+        let _ = hypr_run(&[
+            "keyword",
+            "unbind",
+            &format!("CTRL SHIFT, {}", action.key()),
+        ]);
+    }
+}
+
+/// Whether our binds show up in `hyprctl binds`: `Some(true/false)`, or
+/// `None` when the output can't tell us (then success is trusted, since the
+/// bind commands themselves reported none).
+fn registration(actions: &[CtlAction]) -> Option<bool> {
+    let text = hypr_binds_text()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let binds = parse_hypr_binds(&text);
+    let mentions = |a: &CtlAction| text.contains(&format!("--ctl {}", a.name()));
+    let matches_key = |a: &CtlAction| {
+        binds.iter().any(|b| {
+            b.submap.is_empty()
+                && b.modmask & 0b1111_0101 == HYPR_CTRL_SHIFT
+                && b.key.eq_ignore_ascii_case(&a.key().to_string())
+        })
+    };
+    if binds.is_empty() {
+        return if actions.iter().all(mentions) { Some(true) } else { None };
+    }
+    Some(actions.iter().all(|a| mentions(a) || matches_key(a)))
 }
 
 fn lua_str(raw: &str) -> String {
@@ -257,14 +375,6 @@ fn keyword_bind(exe: &str, action: CtlAction) -> Result<()> {
         .map(|_| ())
 }
 
-fn ours_registered(actions: &[CtlAction]) -> bool {
-    let binds = hypr_binds();
-    actions.iter().all(|action| {
-        let needle = format!("--ctl {}", action.name());
-        binds.iter().any(|b| b.arg.contains(&needle))
-    })
-}
-
 fn bind_hyprland(exe: &str, actions: &'static [CtlAction]) -> Result<Cleanup> {
     // Remember whether we are about to displace the user's own binds.
     let displaced = hypr_binds().iter().any(|b| {
@@ -275,41 +385,34 @@ fn bind_hyprland(exe: &str, actions: &'static [CtlAction]) -> Result<Cleanup> {
                 .any(|a| b.key.eq_ignore_ascii_case(&a.key().to_string()))
             && !b.arg.contains("--ctl ")
     });
-
-    // 1. Lua config (Hyprland >= 0.55), then 2. classic hyprlang.
-    let mut errors = Vec::new();
-    let mut used_lua = false;
-    let lua_result: Result<()> = actions.iter().try_for_each(|&a| lua_bind(exe, a));
-    match lua_result {
-        Ok(()) if ours_registered(actions) => used_lua = true,
-        Ok(()) => errors.push("eval accepted but binds not registered".to_string()),
-        Err(err) => errors.push(format!("{err:#}")),
-    }
-    if !used_lua {
-        let keyword_result: Result<()> = actions.iter().try_for_each(|&a| keyword_bind(exe, a));
-        match keyword_result {
-            Ok(()) if ours_registered(actions) => {}
-            Ok(()) => bail!(
-                "hyprctl accepted the binds but they are not registered ({})",
-                errors.join("; ")
-            ),
-            Err(err) => bail!("{err:#} (lua attempt: {})", errors.join("; ")),
-        }
-    }
-
-    Ok(Box::new(move || {
-        for &action in actions {
-            if used_lua {
-                let _ = hypr_run(&["eval", &lua_unbind_all(action)]);
-            } else {
-                let _ = hypr_run(&["keyword", "unbind", &format!("CTRL SHIFT, {}", action.key())]);
-            }
-        }
+    let restore = move || {
+        hypr_unbind_all(actions);
         if displaced {
-            // Put the user's own binds back.
-            let _ = hypr_run(&["reload"]);
+            let _ = hypr_run(&["reload"]); // puts the user's own binds back
         }
-    }))
+    };
+
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1. Lua config (Hyprland >= 0.55).
+    match actions.iter().try_for_each(|&a| lua_bind(exe, a)) {
+        Ok(()) if registration(actions) != Some(false) => return Ok(Box::new(restore)),
+        Ok(()) => notes.push("lua: binds not visible in `hyprctl binds`".into()),
+        Err(err) => notes.push(format!("lua: {err:#}")),
+    }
+    hypr_unbind_all(actions); // clear any partial result before retrying
+
+    // 2. Classic hyprlang config.
+    match actions.iter().try_for_each(|&a| keyword_bind(exe, a)) {
+        Ok(()) if registration(actions) != Some(false) => return Ok(Box::new(restore)),
+        Ok(()) => notes.push("keyword: binds not visible in `hyprctl binds`".into()),
+        Err(err) => notes.push(format!("keyword: {err:#}")),
+    }
+
+    // Never leave half-registered binds behind (they would hijack the keys
+    // after this process exits).
+    restore();
+    bail!("{}", notes.join("; "))
 }
 
 // -------------------------------------------------------------------- Sway

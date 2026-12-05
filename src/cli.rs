@@ -199,6 +199,10 @@ pub struct Args {
     /// Do not register global Ctrl+Shift+<C/S/E/R/P/Q> hotkeys.
     #[arg(long)]
     pub no_hotkeys: bool,
+
+    /// Internal: release the global hotkeys once process PID has exited.
+    #[arg(long, hide = true, value_name = "PID")]
+    pub hotkey_watchdog: Option<i32>,
 }
 
 impl Args {
@@ -297,6 +301,7 @@ const VALUE_OPTS: &[&str] = &[
     "--delay",
     "--duration",
     "--ctl",
+    "--hotkey-watchdog",
 ];
 
 /// Rearranges argv so recognized flags/options come before positional
